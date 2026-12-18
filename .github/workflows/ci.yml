@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: pom.xml
+
+      - name: Run unit and integration tests
+        run: ./mvnw -B verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+          if-no-files-found: ignore
+
+  docker:
+    name: Build and smoke-test container image
+    runs-on: ubuntu-latest
+    needs: test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: fleetops
+          POSTGRES_USER: fleetops
+          POSTGRES_PASSWORD: fleetops
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fleetops -d fleetops"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: fleetops-backend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run image and assert health
+        run: |
+          docker run -d --name fleetops-smoke --network host \
+            -e DB_URL=jdbc:postgresql://localhost:5432/fleetops \
+            -e DB_USERNAME=fleetops \
+            -e DB_PASSWORD=fleetops \
+            -e JWT_SECRET=ci-smoke-test-secret-key-at-least-32-bytes \
+            fleetops-backend:ci
+          for i in $(seq 1 45); do
+            if curl -fsS http://localhost:8080/actuator/health; then
+              echo
+              echo "container is healthy"
+              docker rm -f fleetops-smoke
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "container did not become healthy"
+          docker logs fleetops-smoke | tail -50
+          docker rm -f fleetops-smoke
+          exit 1
